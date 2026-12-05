@@ -1,0 +1,40 @@
+{
+  "ts": "2026-11-26T10:31:22.584Z",
+  "bitcoin": {
+    "count": 68948,
+    "vsize": 30825743,
+    "totalFee": 5821618,
+    "fees": {
+      "fastest": 2,
+      "halfHour": 1,
+      "hour": 1,
+      "economy": 1
+    }
+  },
+  "evm": {
+    "masterAddress": "0x77787076fCfC8E722F8FaE50814a77DDd98b65be",
+    "blocks": 131,
+    "txs": 1090,
+    "lastBlock": {
+      "number": 130,
+      "hash": "0x0000030f36a7ac17889021e4e33d1e6f20e0e8cf17b2c40a75ea0a4e6da4278a",
+      "miner": "0x77787076fCfC8E722F8FaE50814a77DDd98b65be"
+    }
+  },
+  "formats": {
+    "send": {
+      "jsonrpc": "2.0",
+      "method": "eth_sendRawTransaction",
+      "params": [
+        "0x..."
+      ],
+      "id": 1
+    },
+    "receive": {
+      "jsonrpc": "2.0",
+      "method": "eth_blockNumber",
+      "params": [],
+      "id": 1
+    }
+  }
+}
