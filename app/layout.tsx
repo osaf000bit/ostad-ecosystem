@@ -38,7 +38,7 @@ export default function RootLayout({
     <html lang="fa" dir="rtl" className={`${vazir.variable} ${geistMono.variable} bg-background`}>
       <body className="font-sans antialiased">
         <Providers>{children}</Providers>
-        {process.env.NODE_ENV === 'production' && <Analytics />}
+        <Analytics />
         <SpeedInsights />
       </body>
     </html>
