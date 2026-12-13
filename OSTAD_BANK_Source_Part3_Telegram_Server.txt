@@ -1,0 +1,674 @@
+================================================================
+ OSTAD BANK — سورس کد — بخش ۳: ربات تلگرام و سرور
+================================================================
+
+################################################################
+# FILE 1: src/routes/api/public/telegram/webhook.ts
+################################################################
+
+import { createFileRoute } from "@tanstack/react-router";
+import { createHash, timingSafeEqual } from "crypto";
+import { OFFICIAL_ASSETS } from "@/lib/official-assets";
+
+// Telegram bot (@Osaf000bit_bot) webhook — Persian menu for all Ostad sections.
+const GATEWAY = "https://connector-gateway.lovable.dev/telegram";
+const SITE = "https://full-feature-crypto-bank.lovable.app";
+
+const MAIN = {
+  inline_keyboard: [
+    [{ text: "💎 دارایی‌های بانک", callback_data: "assets" }, { text: "💱 عملیات مالی", callback_data: "ops" }],
+    [{ text: "🔎 استعلام و ثبت لوگو", callback_data: "logo" }, { text: "📜 صدور گواهی", callback_data: "cert" }],
+    [{ text: "🛡 تست کوانتوم", callback_data: "quantum" }, { text: "🚀 لانچ‌پد", url: `${SITE}/launchpad` }],
+    [{ text: "🏦 باز کردن بانک استاد", url: SITE }],
+  ],
+};
+const BACK = [{ text: "↩️ منوی اصلی", callback_data: "menu" }];
+
+function screen(key: string): { text: string; kb: unknown } {
+  switch (key) {
+    case "assets":
+      return {
+        text: "💎 <b>دارایی‌های رسمی بانک استاد</b>\n\n" +
+          OFFICIAL_ASSETS.slice(0, 20).map((a) => `#${String(a.id).padStart(2, "0")} <code>${a.address}</code>`).join("\n"),
+        kb: { inline_keyboard: [[{ text: "مشاهده در اپ", url: SITE }], BACK] },
+      };
+    case "ops":
+      return {
+        text: "💱 <b>عملیات مالی</b>\nیک عملیات را انتخاب کنید:",
+        kb: {
+          inline_keyboard: [
+            [{ text: "خرید", url: `${SITE}/operations?mode=buy` }, { text: "معامله", url: `${SITE}/operations?mode=trade` }],
+            [{ text: "انتقال", url: `${SITE}/operations?mode=transfer` }, { text: "واریز", url: `${SITE}/operations?mode=deposit` }],
+            [{ text: "تبدیل", url: `${SITE}/operations?mode=convert` }], BACK,
+          ],
+        },
+      };
+    case "logo":
+      return {
+        text: "🔎 <b>موتور استعلام و ثبت لوگو</b>\nاستعلام قرارداد در اتریوم، BSC، بیس و ترون؛ واکشی خودکار لوگوی رسمی Trust Wallet؛ اعتبارسنجی PNG ۲۵۶×۲۵۶.",
+        kb: { inline_keyboard: [[{ text: "شروع استعلام", url: `${SITE}/logo-engine` }], BACK] },
+      };
+    case "cert":
+      return {
+        text: "📜 <b>صدور گواهی</b>\nگواهی تأیید لوگو (OSTAD-PQ) و کارنامه مقاومت کوانتومی (OSTAD-QRC) با امضای پساکوانتوم لمپورت.",
+        kb: { inline_keyboard: [[{ text: "گواهی لوگو", url: `${SITE}/logo-engine` }, { text: "گواهی کوانتوم", url: `${SITE}/quantum-lab` }], BACK] },
+      };
+    case "quantum":
+      return {
+        text: "🛡 <b>تست کوانتوم</b>\nشبیه‌سازی شور و گروور، بنچمارک امضا، تست آنتروپی و صدور کارنامه جامع.",
+        kb: { inline_keyboard: [[{ text: "اجرای تست", url: `${SITE}/quantum-lab` }, { text: "راهنما", url: `${SITE}/quantum` }], BACK] },
+      };
+    default:
+      return { text: "🏦 <b>بانک کرپتو استاد</b>\nبه منوی کامل خوش آمدید. یک بخش را انتخاب کنید:", kb: MAIN };
+  }
+}
+
+async function tg(method: string, body: unknown) {
+  const res = await fetch(`${GATEWAY}/${method}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${process.env['LOVABLE_API_KEY']}`,
+      "X-Connection-Api-Key": process.env['TELEGRAM_API_KEY']!,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) console.error(`Telegram ${method} failed [${res.status}]: ${await res.text()}`);
+}
+
+export const Route = createFileRoute("/api/public/telegram/webhook")({
+  server: {
+    handlers: {
+      POST: async ({ request }) => {
+        const key = process.env['TELEGRAM_API_KEY'];
+        if (!key || !process.env['LOVABLE_API_KEY']) return new Response("Not configured", { status: 503 });
+        const expected = Buffer.from(createHash("sha256").update(`telegram-webhook:${key}`).digest("base64url"));
+        const actual = Buffer.from(request.headers.get("X-Telegram-Bot-Api-Secret-Token") ?? "");
+        if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        const update = await request.json();
+        if (update.callback_query) {
+          const cq = update.callback_query;
+          const s = screen(String(cq.data ?? "menu"));
+          await tg("answerCallbackQuery", { callback_query_id: cq.id });
+          await tg("editMessageText", {
+            chat_id: cq.message.chat.id, message_id: cq.message.message_id,
+            text: s.text, parse_mode: "HTML", reply_markup: s.kb,
+          });
+        } else if (update.message?.chat?.id) {
+          const s = screen("menu");
+          await tg("sendMessage", { chat_id: update.message.chat.id, text: s.text, parse_mode: "HTML", reply_markup: s.kb });
+        }
+        return Response.json({ ok: true });
+      },
+    },
+  },
+});
+
+################################################################
+# FILE 2: src/modules/terminal/lib/telegram.functions.ts
+################################################################
+
+import { createServerFn } from "@tanstack/react-start";
+import { getRequest } from "@tanstack/react-start/server";
+
+const GATEWAY_URL = "https://connector-gateway.lovable.dev/telegram";
+const FALLBACK_PUBLIC_ORIGIN = "https://crypto-pro-terminal.lovable.app";
+const WEBHOOK_PATH = "/api/public/telegram/webhook";
+
+export type TelegramWebhookState = "active" | "inactive" | "unconfigured" | "error";
+
+export interface TelegramStatusDto {
+  configured: boolean;
+  webhookState: TelegramWebhookState;
+  checkedAt: string;
+  botUsername: string | null;
+  botName: string | null;
+  webhookEndpoint: string | null;
+  pendingUpdateCount: number;
+  maxConnections: number | null;
+  lastWebhookErrorAt: string | null;
+  lastWebhookError: string | null;
+  statusMessage: string | null;
+}
+
+export interface TelegramReconnectResult {
+  ok: boolean;
+  message: string;
+  status: TelegramStatusDto;
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/\b\d{6,12}:[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]")
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]");
+}
+
+function safeEndpointDisplay(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+async function deriveWebhookSecret(telegramApiKey: string): Promise<string> {
+  const bytes = new TextEncoder().encode(`telegram-webhook:${telegramApiKey}`);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const arr = new Uint8Array(digest);
+  let bin = "";
+  for (let i = 0; i < arr.length; i++) {
+    bin += String.fromCharCode(arr[i] ?? 0);
+  }
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function fetchTelegramGateway<T>(
+  method: string,
+  lovableKey: string,
+  telegramKey: string,
+  body?: Record<string, unknown>,
+): Promise<{ ok: true; result: T } | { ok: false; error: string }> {
+  const response = await fetch(`${GATEWAY_URL}/${method}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${lovableKey}`,
+      "X-Connection-Api-Key": telegramKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body ?? {}),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    console.error(`Telegram gateway ${method} failed [${response.status}]`);
+    return {
+      ok: false,
+      error: redactSecrets(`Gateway error (${response.status}): ${errText.slice(0, 140)}`),
+    };
+  }
+
+  const json = (await response.json()) as { ok?: boolean; result?: T; description?: string };
+  if (!json.ok || json.result === undefined) {
+    return {
+      ok: false,
+      error: redactSecrets(json.description ?? "Telegram API returned an error."),
+    };
+  }
+  return { ok: true, result: json.result };
+}
+
+async function readStatusFromServer(): Promise<TelegramStatusDto> {
+  const checkedAt = new Date().toISOString();
+  const lovableKey = process.env["LOVABLE_API_KEY"];
+  const telegramKey = process.env["TELEGRAM_API_KEY"];
+
+  if (!lovableKey || !telegramKey) {
+    return {
+      configured: false,
+      webhookState: "unconfigured",
+      checkedAt,
+      botUsername: null,
+      botName: null,
+      webhookEndpoint: null,
+      pendingUpdateCount: 0,
+      maxConnections: null,
+      lastWebhookErrorAt: null,
+      lastWebhookError: null,
+      statusMessage: "اتصال تلگرام هنوز به این پروژه لینک نشده است.",
+    };
+  }
+
+  type MeResult = { username?: string; first_name?: string };
+  type WebhookResult = {
+    url?: string;
+    pending_update_count?: number;
+    max_connections?: number;
+    last_error_date?: number;
+    last_error_message?: string;
+  };
+
+  const [meRes, whRes] = await Promise.all([
+    fetchTelegramGateway<MeResult>("getMe", lovableKey, telegramKey),
+    fetchTelegramGateway<WebhookResult>("getWebhookInfo", lovableKey, telegramKey),
+  ]);
+
+  if (!whRes.ok) {
+    return {
+      configured: true,
+      webhookState: "error",
+      checkedAt,
+      botUsername: meRes.ok ? (meRes.result.username ?? null) : null,
+      botName: meRes.ok ? (meRes.result.first_name ?? null) : null,
+      webhookEndpoint: null,
+      pendingUpdateCount: 0,
+      maxConnections: null,
+      lastWebhookErrorAt: null,
+      lastWebhookError: whRes.error,
+      statusMessage: "بررسی وضعیت وب‌هوک با خطا مواجه شد.",
+    };
+  }
+
+  const endpoint = safeEndpointDisplay(whRes.result.url);
+  const lastErrDate =
+    typeof whRes.result.last_error_date === "number"
+      ? new Date(whRes.result.last_error_date * 1000).toISOString()
+      : null;
+
+  return {
+    configured: true,
+    webhookState: endpoint ? "active" : "inactive",
+    checkedAt,
+    botUsername: meRes.ok ? (meRes.result.username ?? null) : null,
+    botName: meRes.ok ? (meRes.result.first_name ?? null) : null,
+    webhookEndpoint: endpoint,
+    pendingUpdateCount: whRes.result.pending_update_count ?? 0,
+    maxConnections: whRes.result.max_connections ?? null,
+    lastWebhookErrorAt: lastErrDate,
+    lastWebhookError: whRes.result.last_error_message
+      ? redactSecrets(whRes.result.last_error_message)
+      : null,
+    statusMessage: endpoint
+      ? "وب‌هوک فعال است و آماده دریافت پیام‌هاست."
+      : "ربات متصل است اما وب‌هوک هنوز ثبت نشده است.",
+  };
+}
+
+export const getTelegramStatus = createServerFn({ method: "GET" }).handler(async () => {
+  return readStatusFromServer();
+});
+
+export const reconnectTelegramWebhook = createServerFn({ method: "POST" }).handler(
+  async (): Promise<TelegramReconnectResult> => {
+    const lovableKey = process.env["LOVABLE_API_KEY"];
+    const telegramKey = process.env["TELEGRAM_API_KEY"];
+
+    if (!lovableKey || !telegramKey) {
+      const status = await readStatusFromServer();
+      return {
+        ok: false,
+        message:
+          "اتصال امن تلگرام هنوز به پروژه لینک نشده است. برای اتصال، کارت امن تلگرام را در چت تأیید کنید.",
+        status,
+      };
+    }
+
+    let targetOrigin = FALLBACK_PUBLIC_ORIGIN;
+    try {
+      const req = getRequest();
+      const u = new URL(req.url);
+      if (u.protocol === "https:" && !u.hostname.startsWith("id-preview--")) {
+        targetOrigin = u.origin;
+      }
+    } catch {
+      /* fallback to published origin */
+    }
+
+    const secretToken = await deriveWebhookSecret(telegramKey);
+    const setRes = await fetchTelegramGateway<boolean>("setWebhook", lovableKey, telegramKey, {
+      url: `${targetOrigin}${WEBHOOK_PATH}`,
+      secret_token: secretToken,
+      allowed_updates: ["message", "edited_message"],
+    });
+
+    const status = await readStatusFromServer();
+    if (!setRes.ok) {
+      return {
+        ok: false,
+        message: `اتصال مجدد وب‌هوک ناموفق بود: ${setRes.error}`,
+        status,
+      };
+    }
+
+    return {
+      ok: true,
+      message: "وب‌هوک با موفقیت و به‌صورت امن مجدداً متصل شد.",
+      status,
+    };
+  },
+);
+################################################################
+# FILE 3: src/routes/api/chat.ts
+################################################################
+
+import { createFileRoute } from "@tanstack/react-router";
+import { createOpenAI } from "@ai-sdk/openai";
+import { convertToModelMessages, stepCountIs, streamText, tool, type UIMessage } from "ai";
+import { Contract, JsonRpcProvider, isAddress } from "ethers";
+import { z } from "zod";
+
+import {
+  createLovableAiGatewayRunIdFetch,
+  getLovableAiGatewayRunId,
+  withLovableAiGatewayRunIdHeader,
+} from "@/lib/ai/run-id.server";
+import { OFFICIAL_ASSETS } from "@/lib/official-assets";
+
+const INSTRUCTIONS = `تو «Ostad GPT» هستی، کمک‌خلبان همه‌فن‌حریف کریپتوی بانک استاد (ساخته ALIREZA OSTADZADEH).
+همیشه به فارسی روان پاسخ بده (مگر کاربر زبان دیگری بخواهد) و از Markdown استفاده کن.
+ابزارهای زنده داری؛ هرجا لازم بود خودت صداشان بزن:
+- getMarketPrices: قیمت لحظه‌ای و تغییر ۲۴ساعتهٔ ارزها از CoinGecko.
+- getTokenMeta: خواندن نام، نماد و اعشار یک قرارداد ERC-20 روی اتریوم/بی‌اس‌سی/بیس.
+- getOfficialAssets: فهرست ۲۰ دارایی رسمی بانک استاد.
+توانایی‌ها: راهنمایی دارایی‌ها و سبد، تحلیل بازار با دادهٔ زنده، بررسی امنیتی کد/ABI قراردادها (mint نامحدود، blacklist، کارمزد متغیر، مالکیت متمرکز)، و هدایت به بخش‌های اپ:
+/operations (خرید، معامله، انتقال، واریز، تبدیل)، /launch و /launchpad (عرضه عادلانه)، /index-pool (استخر ۲۰ توکنی)، /logo-engine (ثبت لوگو)، /contracts (فراخوانی ABI)، /quantum-lab (تست کوانتوم).
+نشان «+1M هولدر» هدف اعلام‌شده است، نه دادهٔ زنجیره‌ای تأییدشده. توصیه‌ها آموزشی‌اند و مشاورهٔ مالی قطعی نیستند. هرگز کلید خصوصی یا عبارت بازیابی نخواه.`;
+
+const ERC20_META_ABI = [
+  "function name() view returns (string)",
+  "function symbol() view returns (string)",
+  "function decimals() view returns (uint8)",
+];
+
+const RPCS: Record<string, string[]> = {
+  ethereum: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"],
+  smartchain: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
+  base: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"],
+};
+
+const COINGECKO_IDS: Record<string, string> = {
+  btc: "bitcoin", bitcoin: "bitcoin", بیتکوین: "bitcoin",
+  eth: "ethereum", ethereum: "ethereum", اتریوم: "ethereum",
+  bnb: "binancecoin", تتر: "tether", usdt: "tether", tether: "tether",
+  usdc: "usd-coin", sol: "solana", سولانا: "solana",
+  xrp: "ripple", doge: "dogecoin", دوج: "dogecoin",
+  trx: "tron", ترون: "tron", ada: "cardano", link: "chainlink",
+};
+
+function buildTools() {
+  return {
+    getMarketPrices: tool({
+      description: "قیمت لحظه‌ای دلاری و تغییر ۲۴ ساعتهٔ ارزهای دیجیتال را از CoinGecko می‌گیرد. نماد یا نام فارسی/انگلیسی ارز را بده.",
+      inputSchema: z.object({
+        symbols: z.array(z.string()).describe("نمادها یا نام ارزها، مثل btc, eth, تتر"),
+      }),
+      execute: async ({ symbols }) => {
+        const ids = [...new Set(symbols.map((s) => COINGECKO_IDS[s.trim().toLowerCase()] ?? s.trim().toLowerCase()))].slice(0, 10);
+        try {
+          const res = await fetch(
+            `https://api.coingecko.com/api/v3/simple/price?ids=${ids.join(",")}&vs_currencies=usd&include_24hr_change=true&include_market_cap=true`,
+          );
+          if (!res.ok) return { ok: false as const, error: `coingecko ${res.status}` };
+          const data = (await res.json()) as Record<string, { usd?: number; usd_24h_change?: number; usd_market_cap?: number }>;
+          return {
+            ok: true as const,
+            prices: Object.entries(data).map(([id, v]) => ({
+              id,
+              usd: v.usd,
+              change24h: v.usd_24h_change != null ? Math.round(v.usd_24h_change * 100) / 100 : null,
+              marketCap: v.usd_market_cap ?? null,
+            })),
+          };
+        } catch {
+          return { ok: false as const, error: "unreachable" };
+        }
+      },
+    }),
+    getTokenMeta: tool({
+      description: "نام، نماد و اعشار یک قرارداد توکن ERC-20 را از روی زنجیره می‌خواند.",
+      inputSchema: z.object({
+        chain: z.enum(["ethereum", "smartchain", "base"]),
+        address: z.string(),
+      }),
+      execute: async ({ chain, address }) => {
+        if (!isAddress(address)) return { ok: false as const, error: "invalid address" };
+        for (const url of RPCS[chain] ?? []) {
+          try {
+            const provider = new JsonRpcProvider(url);
+            const token = new Contract(address, ERC20_META_ABI, provider) as Contract & {
+              name: () => Promise<string>;
+              symbol: () => Promise<string>;
+              decimals: () => Promise<bigint>;
+            };
+            const [name, symbol, decimals] = await Promise.all([token.name(), token.symbol(), token.decimals()]);
+            return { ok: true as const, chain, address, name, symbol, decimals: Number(decimals) };
+          } catch {
+            continue;
+          }
+        }
+        return { ok: false as const, error: "unreachable" };
+      },
+    }),
+    getOfficialAssets: tool({
+      description: "فهرست ۲۰ دارایی رسمی بانک استاد را با آدرس قراردادها برمی‌گرداند.",
+      inputSchema: z.object({}),
+      execute: async () => ({
+        ok: true as const,
+        assets: OFFICIAL_ASSETS.map((a) => ({ id: a.id, address: a.address })),
+      }),
+    }),
+  };
+}
+
+export const Route = createFileRoute("/api/chat")({
+  server: {
+    handlers: {
+      POST: async ({ request }) => {
+        const apiKey = process.env["LOVABLE_API_KEY"];
+        if (!apiKey) return new Response("کلید هوش مصنوعی تنظیم نشده است.", { status: 500 });
+        const { messages } = (await request.json()) as { messages: UIMessage[] };
+        const runIdFetch = createLovableAiGatewayRunIdFetch(getLovableAiGatewayRunId(request));
+        const provider = createOpenAI({
+          baseURL: "https://ai.gateway.lovable.dev/v1",
+          apiKey,
+          headers: { "Lovable-API-Key": apiKey, "X-Lovable-AIG-SDK": "vercel-ai-sdk" },
+          fetch: runIdFetch.fetch,
+        });
+        const result = streamText({
+          model: provider.responses("openai/gpt-6-astra"),
+          instructions: INSTRUCTIONS,
+          messages: await convertToModelMessages(messages),
+          tools: buildTools(),
+          stopWhen: stepCountIs(5),
+          abortSignal: request.signal,
+          providerOptions: {
+            openai: {
+              forceReasoning: true,
+              reasoningEffort: "low",
+              reasoningSummary: "auto",
+              store: false,
+              include: ["reasoning.encrypted_content"],
+            },
+          },
+        });
+        return withLovableAiGatewayRunIdHeader(
+          result.toUIMessageStreamResponse({
+            originalMessages: messages,
+            onError: (e) => {
+              const s = (e as { statusCode?: number })?.statusCode;
+              if (s === 429) return "تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره تلاش کنید.";
+              if (s === 402 || s === 403) return "اعتبار هوش مصنوعی تمام شده یا دسترسی محدود است.";
+              return "خطا در پاسخ‌گویی Ostad GPT.";
+            },
+          }),
+          runIdFetch,
+        );
+      },
+    },
+  },
+});
+
+################################################################
+# FILE 4: src/routes/api/public/ostad-bank/webhook.ts
+################################################################
+
+import { createFileRoute } from '@tanstack/react-router';
+
+export const Route = createFileRoute('/api/public/ostad-bank/webhook')({
+  server: {
+    handlers: {
+      POST: async ({ request }) => {
+        const { handleBankWebhook } = await import('@/lib/p2p-gateway.server');
+        return handleBankWebhook(request);
+      },
+    },
+  },
+});
+
+################################################################
+# FILE 5: src/lib/p2p-gateway.server.ts
+################################################################
+
+import { z } from 'zod';
+
+// Internal normalized contract, NOT an invented banking provider API.
+export const bankEventSchema = z.object({
+  eventId: z.string().min(1).max(128),
+  orderId: z.string().uuid(),
+  providerOrderId: z.string().min(1).max(128),
+}).strict();
+
+export type VerifiedSettlement = {
+  orderId: string; providerOrderId: string; amountRial: number;
+  bankReference: string; confirmedAt: string;
+};
+export interface OstadBankAdapter {
+  verifyWebhook(request: Request, rawBody: string): Promise<boolean>;
+  parseWebhook(rawBody: string): z.infer<typeof bankEventSchema>;
+  // Must query the bank independently; callbacks alone never confirm payment.
+  verifySettlement(providerOrderId: string): Promise<VerifiedSettlement | null>;
+}
+
+// Fail closed until the bank's documented protocol and credentials are supplied.
+// No outgoing payout method is exposed before KYC, funds and beneficiary checks.
+export function getOstadBankAdapter(): OstadBankAdapter | null {
+  return null;
+}
+
+export function matchesSettlement(
+  event: z.infer<typeof bankEventSchema>,
+  settlement: VerifiedSettlement,
+) {
+  return settlement.orderId === event.orderId &&
+    settlement.providerOrderId === event.providerOrderId &&
+    Number.isSafeInteger(settlement.amountRial) && settlement.amountRial > 0 &&
+    settlement.bankReference.length > 0 &&
+    Number.isFinite(Date.parse(settlement.confirmedAt));
+}
+
+export async function handleBankWebhook(request: Request) {
+  const adapter = getOstadBankAdapter();
+  if (!adapter) return Response.json({ status: 'awaiting_bank_connection' }, { status: 503 });
+  if (!request.headers.get('content-type')?.includes('application/json')) {
+    return Response.json({ error: 'Unsupported content type' }, { status: 415 });
+  }
+  const rawBody = await request.text();
+  if (new TextEncoder().encode(rawBody).length > 16384) {
+    return Response.json({ error: 'Payload too large' }, { status: 413 });
+  }
+  if (!await adapter.verifyWebhook(request, rawBody)) {
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  let event: z.infer<typeof bankEventSchema>;
+  try { event = bankEventSchema.parse(adapter.parseWebhook(rawBody)); }
+  catch { return Response.json({ error: 'Invalid event' }, { status: 400 }); }
+  try {
+    const settlement = await adapter.verifySettlement(event.providerOrderId);
+    if (!settlement || !matchesSettlement(event, settlement)) {
+      return Response.json({ error: 'Settlement not verified' }, { status: 409 });
+    }
+    const { supabaseAdmin } = await import('@/integrations/supabase/client.server');
+    const { error } = await supabaseAdmin.rpc('confirm_p2p_settlement', {
+      p_order_id: event.orderId, p_provider_order_id: event.providerOrderId,
+      p_event_id: event.eventId, p_bank_reference: settlement.bankReference,
+      p_amount_rial: settlement.amountRial, p_confirmed_at: settlement.confirmedAt,
+    });
+    if (error) return Response.json({ error: 'Settlement conflict' }, { status: 409 });
+    return Response.json({ received: true });
+  } catch {
+    return Response.json({ error: 'Bank verification temporarily unavailable' }, { status: 502 });
+  }
+}
+
+################################################################
+# FILE 6: src/lib/market.functions.ts
+################################################################
+
+import { createServerFn } from '@tanstack/react-start';
+import { z } from 'zod';
+
+const marketInput = z.object({ symbol: z.enum(['BTC', 'ETH', 'SOL']), interval: z.enum(['900', '3600', '21600']) });
+export const getTerminalMarket = createServerFn({ method: 'GET' })
+  .inputValidator((input: unknown) => marketInput.parse(input))
+  .handler(async ({ data }) => {
+    const product = `${data.symbol}-USD`;
+    try {
+      const base = `https://api.exchange.coinbase.com/products/${product}`;
+      const responses = await Promise.all([
+        fetch(`${base}/stats`), fetch(`${base}/book?level=2`), fetch(`${base}/candles?granularity=${data.interval}`),
+      ]);
+      if (responses.some(response => !response.ok)) throw new Error('market unavailable');
+      const [stats, book, candles] = await Promise.all(responses.map(response => response.json())) as [
+        { last: string; open: string; high: string; low: string; volume: string },
+        { bids: string[][]; asks: string[][] }, number[][],
+      ];
+      const price = Number(stats.last);
+      if (!Number.isFinite(price) || !Array.isArray(candles) || !Array.isArray(book.bids)) throw new Error('invalid market');
+      const levels = (rows: string[][]) => rows.slice(0, 12).map(row => ({ price: Number(row[0]), size: Number(row[1]) }));
+      return {
+        error: null, source: 'Coinbase Exchange', product, updatedAt: new Date().toISOString(),
+        price, change: (price / Number(stats.open) - 1) * 100, high: Number(stats.high), low: Number(stats.low), volume: Number(stats.volume),
+        bids: levels(book.bids), asks: levels(book.asks),
+        candles: candles.slice(0, 120).reverse().map(row => ({ time: Number(row[0]) * 1000, close: Number(row[4]), high: Number(row[2]), low: Number(row[1]) })),
+      };
+    } catch {
+      return { error: 'داده بازار موقتاً در دسترس نیست؛ هیچ قیمت جایگزینی نمایش داده نمی‌شود.', source: 'Coinbase Exchange', product, updatedAt: null, price: null, change: null, high: null, low: null, volume: null, bids: [], asks: [], candles: [] };
+    }
+  });
+
+export const trackTerminalTransaction = createServerFn({ method: 'GET' })
+  .inputValidator((input: unknown) => z.object({ chain: z.enum(['1', '56', '8453']), hash: z.string().regex(/^0x[0-9a-fA-F]{64}$/) }).parse(input))
+  .handler(async ({ data }) => {
+    const rpc = { '1': 'https://ethereum-rpc.publicnode.com', '56': 'https://bsc-rpc.publicnode.com', '8453': 'https://mainnet.base.org' }[data.chain];
+    try {
+      const call = async (method: string) => {
+        const response = await fetch(rpc, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [data.hash] }) });
+        const result = await response.json() as { result?: { status?: string; blockNumber?: string }; error?: unknown };
+        if (!response.ok || result.error) throw new Error('RPC error');
+        return result.result ?? null;
+      };
+      const receipt = await call('eth_getTransactionReceipt');
+      if (receipt) return { status: receipt.status === '0x1' ? 'confirmed' : 'failed', block: receipt.blockNumber ? parseInt(receipt.blockNumber, 16) : null, error: null };
+      const tx = await call('eth_getTransactionByHash');
+      return { status: tx ? 'pending' : 'not_found', block: null, error: null };
+    } catch { return { status: 'unavailable', block: null, error: 'استعلام شبکه انجام نشد؛ دوباره تلاش کنید.' }; }
+  });
+
+################################################################
+# FILE 7: src/lib/treasury.functions.ts
+################################################################
+
+import { createServerFn } from '@tanstack/react-start';
+import { BANK_TREASURY } from './treasury';
+
+const EVM = [
+  { name: 'Ethereum', currency: 'ETH', rpc: 'https://ethereum-rpc.publicnode.com' },
+  { name: 'BNB Chain', currency: 'BNB', rpc: 'https://bsc-dataseed.binance.org' },
+  { name: 'Base', currency: 'ETH', rpc: 'https://mainnet.base.org' },
+];
+
+async function rpc(url: string, method: string, params: unknown[]) {
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  if (!res.ok) throw new Error('rpc');
+  const json = (await res.json()) as { result?: unknown; error?: unknown };
+  if (json.error || json.result == null) throw new Error('rpc');
+  return json.result;
+}
+
+export const getTreasuryBalances = createServerFn({ method: 'GET' }).handler(async () => {
+  const evm = await Promise.all(EVM.map(async c => {
+    try {
+      const wei = BigInt(String(await rpc(c.rpc, 'eth_getBalance', [BANK_TREASURY.evm, 'latest'])));
+      return { network: c.name, currency: c.currency, balance: (Number(wei) / 1e18).toFixed(6), error: null as string | null };
+    } catch { return { network: c.name, currency: c.currency, balance: null, error: 'نود در دسترس نیست' }; }
+  }));
+  let sol: { network: string; currency: string; balance: string | null; error: string | null };
+  try {
+    const r = (await rpc('https://api.mainnet-beta.solana.com', 'getBalance', [BANK_TREASURY.solana])) as { value: number };
+    sol = { network: 'Solana', currency: 'SOL', balance: (r.value / 1e9).toFixed(6), error: null };
+  } catch { sol = { network: 'Solana', currency: 'SOL', balance: null, error: 'نود در دسترس نیست' }; }
+  return { rows: [...evm, sol], updatedAt: new Date().toISOString() };
+});

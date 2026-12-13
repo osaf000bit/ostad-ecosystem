@@ -1,0 +1,1782 @@
+================================================================
+ OSTAD BANK — سورس کد — بخش ۱: قراردادها و هسته
+ قراردادهای Solidity، امضای EIP-712، کیف‌پول، خزانه، ترید، دیپلوی، مهاجرت
+================================================================
+
+################################################################################
+# FILE 1: contracts/OstadFairLaunch.sol
+# قرارداد توکن استاد (OstadToken - ERC20) و عرضه منصفانه (Fair Launch)
+################################################################################
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+contract OstadToken {
+    string public name;
+    string public symbol;
+    uint8 public constant decimals = 18;
+    uint256 public totalSupply;
+
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+
+    constructor(string memory _name, string memory _symbol, uint256 _supply, address _owner) {
+        name = _name;
+        symbol = _symbol;
+        totalSupply = _supply;
+        balanceOf[_owner] = _supply;
+        emit Transfer(address(0), _owner, _supply);
+    }
+
+    function transfer(address to, uint256 value) external returns (bool) {
+        _transfer(msg.sender, to, value);
+        return true;
+    }
+
+    function approve(address spender, uint256 value) external returns (bool) {
+        allowance[msg.sender][spender] = value;
+        emit Approval(msg.sender, spender, value);
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 value) external returns (bool) {
+        uint256 allowed = allowance[from][msg.sender];
+        require(allowed >= value, "allowance");
+        if (allowed != type(uint256).max) {
+            allowance[from][msg.sender] = allowed - value;
+        }
+        _transfer(from, to, value);
+        return true;
+    }
+
+    function _transfer(address from, address to, uint256 value) internal {
+        require(to != address(0), "to zero");
+        uint256 bal = balanceOf[from];
+        require(bal >= value, "balance");
+        unchecked {
+            balanceOf[from] = bal - value;
+            balanceOf[to] += value;
+        }
+        emit Transfer(from, to, value);
+    }
+}
+
+contract OstadFairLaunch {
+    address public immutable owner;
+    OstadToken public immutable token;
+    uint256 public immutable tokensForSale;
+    uint256 public immutable startTime;
+    uint256 public immutable endTime;
+    uint256 public immutable softCap;
+    uint256 public immutable hardCap;
+    uint256 public immutable maxPerWallet;
+
+    uint256 public totalRaised;
+    bool public ownerWithdrawn;
+    mapping(address => uint256) public contribution;
+    mapping(address => bool) public claimed;
+
+    event Contributed(address indexed buyer, uint256 amount);
+    event Claimed(address indexed buyer, uint256 tokens);
+    event Refunded(address indexed buyer, uint256 amount);
+    event Finalized(uint256 raised);
+
+    constructor(
+        address _token,
+        uint256 _tokensForSale,
+        uint256 _startTime,
+        uint256 _endTime,
+        uint256 _softCap,
+        uint256 _hardCap,
+        uint256 _maxPerWallet,
+        address _owner
+    ) {
+        require(_endTime > _startTime, "time");
+        require(_hardCap >= _softCap && _hardCap > 0, "caps");
+        token = OstadToken(_token);
+        tokensForSale = _tokensForSale;
+        startTime = _startTime;
+        endTime = _endTime;
+        softCap = _softCap;
+        hardCap = _hardCap;
+        maxPerWallet = _maxPerWallet;
+        owner = _owner;
+    }
+
+    function status() external view returns (uint8) {
+        if (block.timestamp < startTime) return 0; // upcoming
+        if (block.timestamp <= endTime && totalRaised < hardCap) return 1; // live
+        if (totalRaised >= softCap) return 2; // success
+        return 3; // failed
+    }
+
+    function contribute() public payable {
+        require(block.timestamp >= startTime, "not started");
+        require(block.timestamp <= endTime, "ended");
+        require(msg.value > 0, "zero");
+        require(totalRaised + msg.value <= hardCap, "hard cap");
+        if (maxPerWallet > 0) {
+            require(contribution[msg.sender] + msg.value <= maxPerWallet, "wallet cap");
+        }
+        contribution[msg.sender] += msg.value;
+        totalRaised += msg.value;
+        emit Contributed(msg.sender, msg.value);
+    }
+
+    receive() external payable {
+        contribute();
+    }
+
+    function tokensOf(address buyer) public view returns (uint256) {
+        if (totalRaised == 0) return 0;
+        return (tokensForSale * contribution[buyer]) / totalRaised;
+    }
+
+    function claim() external {
+        require(block.timestamp > endTime || totalRaised >= hardCap, "not finished");
+        require(totalRaised >= softCap, "soft cap not met");
+        require(!claimed[msg.sender], "claimed");
+        uint256 amount = tokensOf(msg.sender);
+        require(amount > 0, "nothing");
+        claimed[msg.sender] = true;
+        require(token.transfer(msg.sender, amount), "transfer");
+        emit Claimed(msg.sender, amount);
+    }
+
+    function refund() external {
+        require(block.timestamp > endTime, "not finished");
+        require(totalRaised < softCap, "succeeded");
+        uint256 amount = contribution[msg.sender];
+        require(amount > 0, "nothing");
+        contribution[msg.sender] = 0;
+        (bool ok, ) = msg.sender.call{value: amount}("");
+        require(ok, "send");
+        emit Refunded(msg.sender, amount);
+    }
+
+    function withdraw() external {
+        require(msg.sender == owner, "not owner");
+        require(block.timestamp > endTime || totalRaised >= hardCap, "not finished");
+        require(totalRaised >= softCap, "soft cap not met");
+        require(!ownerWithdrawn, "done");
+        ownerWithdrawn = true;
+        (bool ok, ) = owner.call{value: address(this).balance}("");
+        require(ok, "send");
+        emit Finalized(totalRaised);
+    }
+}
+
+################################################################################
+# FILE 2: contracts/OstadIndexPool.sol
+# استخر شاخص چند ارزی استاد (Multi-Token Index Pool)
+################################################################################
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+interface IERC20Min {
+    function transferFrom(address, address, uint256) external returns (bool);
+    function transfer(address, uint256) external returns (bool);
+    function balanceOf(address) external view returns (uint256);
+}
+
+/// @title Ostad multi-token index pool — every listed token lives in one shared pool.
+/// Shares are minted proportionally; every token movement is logged on-chain.
+contract OstadIndexPool {
+    string public constant name = "Ostad Index Pool";
+    string public constant symbol = "OSTAD-IDX";
+    uint8 public constant decimals = 18;
+    uint256 public totalSupply;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    address[] public tokens;
+    address public immutable creator;
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+    event TokenMoved(address indexed user, address indexed token, uint256 amount, bool deposit);
+    event Joined(address indexed user, uint256 shares);
+    event Exited(address indexed user, uint256 shares);
+
+    constructor(address[] memory _tokens) {
+        require(_tokens.length >= 2 && _tokens.length <= 32, "token count");
+        for (uint256 i = 0; i < _tokens.length; i++) {
+            for (uint256 j = 0; j < i; j++) require(_tokens[i] != _tokens[j], "duplicate");
+        }
+        tokens = _tokens;
+        creator = msg.sender;
+    }
+
+    function tokenCount() external view returns (uint256) { return tokens.length; }
+    function getTokens() external view returns (address[] memory) { return tokens; }
+
+    function reserves() public view returns (uint256[] memory r) {
+        r = new uint256[](tokens.length);
+        for (uint256 i = 0; i < tokens.length; i++) r[i] = IERC20Min(tokens[i]).balanceOf(address(this));
+    }
+
+    /// First deposit: seeds all tokens at once with chosen amounts.
+    function initialize(uint256[] calldata amounts, uint256 shares) external {
+        require(totalSupply == 0, "initialized");
+        require(amounts.length == tokens.length && shares > 0, "bad input");
+        for (uint256 i = 0; i < tokens.length; i++) {
+            require(amounts[i] > 0, "zero amount");
+            _pull(tokens[i], amounts[i]);
+        }
+        _mint(msg.sender, shares);
+        emit Joined(msg.sender, shares);
+    }
+
+    /// Later deposits: all tokens in the current pool ratio.
+    function join(uint256 shares) external {
+        require(totalSupply > 0 && shares > 0, "not ready");
+        uint256[] memory r = reserves();
+        uint256 ts = totalSupply;
+        for (uint256 i = 0; i < tokens.length; i++) {
+            uint256 amt = (r[i] * shares + ts - 1) / ts;
+            _pull(tokens[i], amt);
+        }
+        _mint(msg.sender, shares);
+        emit Joined(msg.sender, shares);
+    }
+
+    function exit(uint256 shares) external {
+        require(shares > 0 && balanceOf[msg.sender] >= shares, "balance");
+        uint256[] memory r = reserves();
+        uint256 ts = totalSupply;
+        balanceOf[msg.sender] -= shares;
+        totalSupply -= shares;
+        emit Transfer(msg.sender, address(0), shares);
+        for (uint256 i = 0; i < tokens.length; i++) {
+            uint256 amt = (r[i] * shares) / ts;
+            if (amt > 0) {
+                require(IERC20Min(tokens[i]).transfer(msg.sender, amt), "transfer");
+                emit TokenMoved(msg.sender, tokens[i], amt, false);
+            }
+        }
+        emit Exited(msg.sender, shares);
+    }
+
+    function transfer(address to, uint256 v) external returns (bool) { _move(msg.sender, to, v); return true; }
+    function approve(address s, uint256 v) external returns (bool) {
+        allowance[msg.sender][s] = v; emit Approval(msg.sender, s, v); return true;
+    }
+    function transferFrom(address f, address t, uint256 v) external returns (bool) {
+        uint256 a = allowance[f][msg.sender];
+        if (a != type(uint256).max) { require(a >= v, "allowance"); allowance[f][msg.sender] = a - v; }
+        _move(f, t, v); return true;
+    }
+
+    function _pull(address token, uint256 amt) internal {
+        uint256 before = IERC20Min(token).balanceOf(address(this));
+        require(IERC20Min(token).transferFrom(msg.sender, address(this), amt), "transferFrom");
+        uint256 got = IERC20Min(token).balanceOf(address(this)) - before;
+        emit TokenMoved(msg.sender, token, got, true);
+    }
+    function _mint(address to, uint256 v) internal { totalSupply += v; balanceOf[to] += v; emit Transfer(address(0), to, v); }
+    function _move(address f, address t, uint256 v) internal {
+        require(balanceOf[f] >= v, "balance"); balanceOf[f] -= v; balanceOf[t] += v; emit Transfer(f, t, v);
+    }
+}
+
+################################################################################
+# FILE 3: src/lib/eip712.ts
+# ماژول امضای ساختاریافته EIP-712 بانک استاد
+################################################################################
+
+import { TypedDataEncoder, verifyTypedData, type TypedDataDomain } from "ethers";
+
+export const BANK_VERIFYING_CONTRACT = "0x77787076fCfC8E722F8FaE50814a77DDd98b65be";
+
+export const BANK_OPERATION_TYPES = {
+  BankOperation: [
+    { name: "operation", type: "string" },
+    { name: "from", type: "address" },
+    { name: "to", type: "address" },
+    { name: "token", type: "address" },
+    { name: "amount", type: "string" },
+    { name: "nonce", type: "uint256" },
+    { name: "deadline", type: "uint256" },
+  ],
+};
+
+export type BankOperation = {
+  operation: string;
+  from: string;
+  to: string;
+  token: string;
+  amount: string;
+  nonce: bigint;
+  deadline: bigint;
+};
+
+export function bankDomain(chainId: number): TypedDataDomain {
+  return { name: "Ostad Crypto Bank", version: "1", chainId, verifyingContract: BANK_VERIFYING_CONTRACT };
+}
+
+export function newBankOperation(input: Omit<BankOperation, "nonce" | "deadline">, ttlSeconds = 600, now = Date.now()): BankOperation {
+  const rand = new Uint32Array(2);
+  crypto.getRandomValues(rand);
+  return { ...input, nonce: (BigInt(now) << 32n) | BigInt(rand[0]!), deadline: BigInt(Math.floor(now / 1000) + ttlSeconds) };
+}
+
+export function operationDigest(chainId: number, op: BankOperation) {
+  return TypedDataEncoder.hash(bankDomain(chainId), BANK_OPERATION_TYPES, op);
+}
+
+export function verifyBankOperation(chainId: number, op: BankOperation, signature: string, nowSec = Math.floor(Date.now() / 1000)) {
+  if (BigInt(nowSec) > op.deadline) return false;
+  try {
+    return verifyTypedData(bankDomain(chainId), BANK_OPERATION_TYPES, op, signature).toLowerCase() === op.from.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+type TypedSigner = { signTypedData: (d: TypedDataDomain, t: typeof BANK_OPERATION_TYPES, v: BankOperation) => Promise<string> };
+
+export async function signBankOperation(signer: TypedSigner, chainId: number, op: BankOperation) {
+  const signature = await signer.signTypedData(bankDomain(chainId), BANK_OPERATION_TYPES, op);
+  if (!verifyBankOperation(chainId, op, signature)) throw new Error("امضای EIP-712 تأیید نشد");
+  return { signature, digest: operationDigest(chainId, op) };
+}
+
+################################################################
+# FILE 4: src/lib/wallet.tsx
+################################################################
+
+import {
+  BrowserProvider,
+  FallbackProvider,
+  JsonRpcProvider,
+  Wallet,
+  type Eip1193Provider,
+} from "ethers";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+
+import {
+  createEncryptedWalletVault,
+  parseWalletVault,
+  serializeWalletVault,
+  unlockEncryptedWalletVault,
+  WALLET_VAULT_KEY,
+  type EncryptedWalletVault,
+} from "@/lib/wallet-vault";
+
+export type ChainInfo = {
+  id: number;
+  name: string;
+  currency: string;
+  rpcUrls: string[];
+  explorer: string;
+};
+
+export const CHAINS: ChainInfo[] = [
+  {
+    id: 1,
+    name: "اتریوم",
+    currency: "ETH",
+    rpcUrls: [
+      "https://ethereum-rpc.publicnode.com",
+      "https://eth.drpc.org",
+      "https://1rpc.io/eth",
+    ],
+    explorer: "https://etherscan.io",
+  },
+  {
+    id: 8453,
+    name: "بیس",
+    currency: "ETH",
+    rpcUrls: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"],
+    explorer: "https://basescan.org",
+  },
+  {
+    id: 56,
+    name: "بی‌ان‌بی چین",
+    currency: "BNB",
+    rpcUrls: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
+    explorer: "https://bscscan.com",
+  },
+  {
+    id: 11155111,
+    name: "سپولیا (آزمایشی)",
+    currency: "ETH",
+    rpcUrls: ["https://ethereum-sepolia-rpc.publicnode.com"],
+    explorer: "https://sepolia.etherscan.io",
+  },
+  {
+    id: 84532,
+    name: "بیس سپولیا (آزمایشی)",
+    currency: "ETH",
+    rpcUrls: ["https://sepolia.base.org"],
+    explorer: "https://sepolia.basescan.org",
+  },
+  {
+    id: 1337,
+    name: "Ostad Chain (استاد چین)",
+    currency: "OSTAD",
+    rpcUrls: ["http://127.0.0.1:8545"],
+    explorer: "",
+  },
+];
+
+export function chainById(id: number | null): ChainInfo | undefined {
+  return CHAINS.find((c) => c.id === id);
+}
+
+type EthereumProvider = Eip1193Provider & {
+  on?: (event: string, handler: (...args: unknown[]) => void) => void;
+  removeListener?: (event: string, handler: (...args: unknown[]) => void) => void;
+};
+
+export function getEthereum(): EthereumProvider | null {
+  if (typeof window === "undefined") return null;
+  return (window as unknown as { ethereum?: EthereumProvider }).ethereum ?? null;
+}
+
+export function shortAddress(addr: string) {
+  return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+}
+
+function createRpcProvider(chain: ChainInfo): JsonRpcProvider | FallbackProvider {
+  const configs = chain.rpcUrls.map((url, index) => ({
+    provider: new JsonRpcProvider(url, chain.id, { staticNetwork: true }),
+    priority: index + 1,
+    stallTimeout: 1200,
+  }));
+  if (configs.length === 1) return configs[0]!.provider;
+  return new FallbackProvider(configs, chain.id, { quorum: 1, cacheTimeout: 5000 });
+}
+
+function readStoredVault(): EncryptedWalletVault | null {
+  try {
+    const raw = localStorage.getItem(WALLET_VAULT_KEY);
+    if (!raw) return null;
+    const vault = parseWalletVault(raw);
+    if (!vault) localStorage.removeItem(WALLET_VAULT_KEY);
+    return vault;
+  } catch {
+    return null;
+  }
+}
+
+function useWalletState() {
+  const [address, setAddress] = useState<string | null>(null);
+  const [chainId, setChainId] = useState<number | null>(null);
+  const [hasWallet, setHasWallet] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [mode, setMode] = useState<"injected" | "local">("injected");
+  const [storedVault, setStoredVault] = useState<EncryptedWalletVault | null>(null);
+  // The decrypted key lives only in this shared in-memory provider, never in Web Storage.
+  const localKey = useRef<string | null>(null);
+
+  useEffect(() => {
+    const eth = getEthereum();
+    setHasWallet(!!eth);
+    const vault = readStoredVault();
+    if (vault) {
+      setStoredVault(vault);
+      setMode("local");
+      setChainId(vault.chainId);
+      return;
+    }
+    if (!eth) return;
+
+    const sync = async () => {
+      if (localKey.current) return;
+      try {
+        const accounts = (await eth.request({ method: "eth_accounts" })) as string[];
+        setAddress(accounts[0] ?? null);
+        const cid = (await eth.request({ method: "eth_chainId" })) as string;
+        setChainId(Number.parseInt(cid, 16));
+      } catch {
+        /* The UI remains disconnected when the injected wallet is unavailable. */
+      }
+    };
+    void sync();
+
+    const onAccounts = (...args: unknown[]) => {
+      if (localKey.current) return;
+      setAddress((args[0] as string[])[0] ?? null);
+    };
+    const onChain = (...args: unknown[]) => {
+      if (localKey.current) return;
+      setChainId(Number.parseInt(args[0] as string, 16));
+    };
+    eth.on?.("accountsChanged", onAccounts);
+    eth.on?.("chainChanged", onChain);
+    return () => {
+      eth.removeListener?.("accountsChanged", onAccounts);
+      eth.removeListener?.("chainChanged", onChain);
+    };
+  }, []);
+
+  const connect = useCallback(async () => {
+    const eth = getEthereum();
+    if (!eth) throw new Error("کیف پولی پیدا نشد. متامسک را نصب کنید.");
+    setConnecting(true);
+    try {
+      const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
+      localKey.current = null;
+      setMode("injected");
+      setAddress(accounts[0] ?? null);
+      const cid = (await eth.request({ method: "eth_chainId" })) as string;
+      setChainId(Number.parseInt(cid, 16));
+    } finally {
+      setConnecting(false);
+    }
+  }, []);
+
+  const importPrivateKey = useCallback(async (raw: string, chain: ChainInfo, password: string) => {
+    setConnecting(true);
+    try {
+      const { vault, key, address: importedAddress } = await createEncryptedWalletVault(raw, password, chain.id);
+      localStorage.setItem(WALLET_VAULT_KEY, serializeWalletVault(vault));
+      localKey.current = key;
+      setStoredVault(vault);
+      setMode("local");
+      setAddress(importedAddress);
+      setChainId(chain.id);
+      return importedAddress;
+    } finally {
+      setConnecting(false);
+    }
+  }, []);
+
+  const unlockPrivateKey = useCallback(async (password: string) => {
+    if (!storedVault) throw new Error("کیف پول رمزگذاری‌شده‌ای در این مرورگر ذخیره نشده است.");
+    setConnecting(true);
+    try {
+      const unlocked = await unlockEncryptedWalletVault(storedVault, password);
+      localKey.current = unlocked.key;
+      setMode("local");
+      setAddress(unlocked.address);
+      setChainId(unlocked.chainId);
+      return unlocked.address;
+    } finally {
+      setConnecting(false);
+    }
+  }, [storedVault]);
+
+  const disconnect = useCallback(() => {
+    localKey.current = null;
+    try {
+      localStorage.removeItem(WALLET_VAULT_KEY);
+    } catch {
+      /* In-memory disconnect still succeeds when storage is unavailable. */
+    }
+    setStoredVault(null);
+    setMode("injected");
+    setAddress(null);
+    setChainId(null);
+  }, []);
+
+  const switchChain = useCallback(async (target: ChainInfo) => {
+    if (mode === "local") {
+      if (!localKey.current) throw new Error("ابتدا با رمز، قفل کیف پول را باز کنید.");
+      if (storedVault) {
+        const nextVault = { ...storedVault, chainId: target.id };
+        localStorage.setItem(WALLET_VAULT_KEY, serializeWalletVault(nextVault));
+        setStoredVault(nextVault);
+      }
+      setChainId(target.id);
+      return;
+    }
+    const eth = getEthereum();
+    if (!eth) throw new Error("کیف پولی پیدا نشد.");
+    const hex = `0x${target.id.toString(16)}`;
+    try {
+      await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: hex }] });
+    } catch (err) {
+      const code = (err as { code?: number }).code;
+      if (code === 4902) {
+        await eth.request({
+          method: "wallet_addEthereumChain",
+          params: [
+            {
+              chainId: hex,
+              chainName: target.name,
+              nativeCurrency: { name: target.currency, symbol: target.currency, decimals: 18 },
+              rpcUrls: target.rpcUrls,
+              ...(target.explorer ? { blockExplorerUrls: [target.explorer] } : {}),
+            },
+          ],
+        });
+      } else {
+        throw err;
+      }
+    }
+    setChainId(target.id);
+  }, [mode, storedVault]);
+
+  const getSigner = useCallback(async (targetChainId?: number) => {
+    if (mode === "local") {
+      if (!localKey.current) throw new Error("کیف پول قفل است؛ ابتدا رمز آن را وارد کنید.");
+      const chain = chainById(targetChainId ?? chainId);
+      if (!chain || chain.rpcUrls.length === 0) throw new Error("شبکه یا نود کیف پول مشخص نیست");
+      return new Wallet(localKey.current, createRpcProvider(chain));
+    }
+    const eth = getEthereum();
+    if (!eth) throw new Error("کیف پولی پیدا نشد.");
+    const provider = new BrowserProvider(eth);
+    return provider.getSigner();
+  }, [chainId, mode]);
+
+  return {
+    address,
+    chainId,
+    hasWallet,
+    hasStoredWallet: storedVault !== null,
+    connecting,
+    mode,
+    connect,
+    importPrivateKey,
+    unlockPrivateKey,
+    disconnect,
+    switchChain,
+    getSigner,
+  };
+}
+
+type WalletContextValue = ReturnType<typeof useWalletState>;
+const WalletContext = createContext<WalletContextValue | null>(null);
+
+/** One shared session keeps an unlocked imported wallet alive across in-app navigation. */
+export function WalletProvider({ children }: { children: ReactNode }) {
+  const wallet = useWalletState();
+  return <WalletContext.Provider value={wallet}>{children}</WalletContext.Provider>;
+}
+
+export function useWallet(): WalletContextValue {
+  const wallet = useContext(WalletContext);
+  if (!wallet) throw new Error("useWallet must be used inside WalletProvider");
+  return wallet;
+}
+
+################################################################
+# FILE 5: src/lib/wallet-vault.ts
+################################################################
+
+import { Wallet } from "ethers";
+
+export const WALLET_VAULT_KEY = "ostad.wallet.vault.v1";
+export const MIN_VAULT_PASSWORD_LENGTH = 8;
+
+export type EncryptedWalletVault = {
+  version: 1;
+  chainId: number;
+  keystore: string;
+};
+
+export function normalizePrivateKey(raw: string): string {
+  const trimmed = raw.trim();
+  const key = trimmed.startsWith("0x") ? trimmed : `0x${trimmed}`;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(key)) {
+    throw new Error("کلید خصوصی معتبر نیست (۶۴ کاراکتر هگز).");
+  }
+  return key;
+}
+
+function validatePassword(password: string) {
+  if (password.length < MIN_VAULT_PASSWORD_LENGTH) {
+    throw new Error(`رمز کیف پول باید دست‌کم ${MIN_VAULT_PASSWORD_LENGTH} کاراکتر باشد.`);
+  }
+}
+
+/** Creates a standard password-encrypted Ethereum V3 keystore. The raw key is never serialized. */
+export async function createEncryptedWalletVault(raw: string, password: string, chainId: number) {
+  validatePassword(password);
+  if (!Number.isInteger(chainId) || chainId <= 0) throw new Error("شبکه کیف پول معتبر نیست.");
+  const key = normalizePrivateKey(raw);
+  const wallet = new Wallet(key);
+  const keystore = await wallet.encrypt(password);
+  return {
+    vault: { version: 1 as const, chainId, keystore },
+    key,
+    address: wallet.address,
+  };
+}
+
+export async function unlockEncryptedWalletVault(vault: EncryptedWalletVault, password: string) {
+  if (!password) throw new Error("رمز کیف پول را وارد کنید.");
+  try {
+    const wallet = await Wallet.fromEncryptedJson(vault.keystore, password);
+    return { key: wallet.privateKey, address: wallet.address, chainId: vault.chainId };
+  } catch {
+    throw new Error("رمز نادرست است یا کیف پول رمزگذاری‌شده آسیب دیده است.");
+  }
+}
+
+export function serializeWalletVault(vault: EncryptedWalletVault): string {
+  return JSON.stringify(vault);
+}
+
+export function parseWalletVault(raw: string): EncryptedWalletVault | null {
+  try {
+    const value = JSON.parse(raw) as Partial<EncryptedWalletVault>;
+    if (
+      value.version !== 1 ||
+      !Number.isInteger(value.chainId) ||
+      Number(value.chainId) <= 0 ||
+      typeof value.keystore !== "string"
+    ) {
+      return null;
+    }
+    const keystore = JSON.parse(value.keystore) as { version?: unknown; crypto?: unknown; Crypto?: unknown };
+    const crypto = keystore.crypto ?? keystore.Crypto;
+    if (keystore.version !== 3 || !crypto || typeof crypto !== "object") return null;
+    return { version: 1, chainId: Number(value.chainId), keystore: value.keystore };
+  } catch {
+    return null;
+  }
+}
+
+################################################################
+# FILE 6: src/lib/treasury.ts
+################################################################
+
+export const BANK_TREASURY = {
+  evm: '0x77787076fCfC8E722F8FaE50814a77DDd98b65be',
+  boss: '0x77787076fCfC8E722F8FaE50814a77DDd98b65be',
+  solana: '4Ntz9P8MopmZt14BhD2iqAG1XTzWnJfjP9pRuDJpRBLR',
+} as const;
+
+################################################################
+# FILE 7: src/lib/treasury.functions.ts
+################################################################
+
+import { createServerFn } from '@tanstack/react-start';
+import { BANK_TREASURY } from './treasury';
+
+const EVM = [
+  { name: 'Ethereum', currency: 'ETH', rpc: 'https://ethereum-rpc.publicnode.com' },
+  { name: 'BNB Chain', currency: 'BNB', rpc: 'https://bsc-dataseed.binance.org' },
+  { name: 'Base', currency: 'ETH', rpc: 'https://mainnet.base.org' },
+];
+
+async function rpc(url: string, method: string, params: unknown[]) {
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  if (!res.ok) throw new Error('rpc');
+  const json = (await res.json()) as { result?: unknown; error?: unknown };
+  if (json.error || json.result == null) throw new Error('rpc');
+  return json.result;
+}
+
+export const getTreasuryBalances = createServerFn({ method: 'GET' }).handler(async () => {
+  const evm = await Promise.all(EVM.map(async c => {
+    try {
+      const wei = BigInt(String(await rpc(c.rpc, 'eth_getBalance', [BANK_TREASURY.evm, 'latest'])));
+      return { network: c.name, currency: c.currency, balance: (Number(wei) / 1e18).toFixed(6), error: null as string | null };
+    } catch { return { network: c.name, currency: c.currency, balance: null, error: 'نود در دسترس نیست' }; }
+  }));
+  let sol: { network: string; currency: string; balance: string | null; error: string | null };
+  try {
+    const r = (await rpc('https://api.mainnet-beta.solana.com', 'getBalance', [BANK_TREASURY.solana])) as { value: number };
+    sol = { network: 'Solana', currency: 'SOL', balance: (r.value / 1e9).toFixed(6), error: null };
+  } catch { sol = { network: 'Solana', currency: 'SOL', balance: null, error: 'نود در دسترس نیست' }; }
+  return { rows: [...evm, sol], updatedAt: new Date().toISOString() };
+});
+
+################################################################
+# FILE 8: src/lib/amm.ts
+################################################################
+
+import { FallbackProvider, JsonRpcProvider } from "ethers";
+
+import { OFFICIAL_ASSETS } from "@/lib/official-assets";
+
+/** Uniswap V2–compatible DEX deployments used for real on-chain swaps and liquidity. */
+export type Dex = { name: string; router: string; factory: string; wrapped: string; feeBps: number; rpcs: string[] };
+
+export const DEXES: Record<number, Dex> = {
+  1: { name: "Uniswap V2", router: "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D", factory: "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f", wrapped: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", feeBps: 30, rpcs: ["https://ethereum-rpc.publicnode.com", "https://eth.drpc.org", "https://1rpc.io/eth"] },
+  56: { name: "PancakeSwap V2", router: "0x10ED43C718714eb63d5aA57B78B54704E256024E", factory: "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73", wrapped: "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", feeBps: 25, rpcs: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"] },
+  8453: { name: "Uniswap V2 (Base)", router: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24", factory: "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6", wrapped: "0x4200000000000000000000000000000000000006", feeBps: 30, rpcs: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"] },
+};
+
+export const readProvider = (chainId: number) => {
+  const d = DEXES[chainId];
+  if (!d) return null;
+  const configs = d.rpcs.map((rpc, index) => ({
+    provider: new JsonRpcProvider(rpc, chainId, { staticNetwork: true }),
+    priority: index + 1,
+    stallTimeout: 1200,
+  }));
+  return configs.length === 1
+    ? configs[0]!.provider
+    : new FallbackProvider(configs, chainId, { quorum: 1, cacheTimeout: 5000 });
+};
+
+export const ROUTER_ABI = [
+  "function getAmountsOut(uint amountIn, address[] path) view returns (uint[] amounts)",
+  "function swapExactETHForTokensSupportingFeeOnTransferTokens(uint amountOutMin, address[] path, address to, uint deadline) payable",
+  "function swapExactTokensForETHSupportingFeeOnTransferTokens(uint amountIn, uint amountOutMin, address[] path, address to, uint deadline)",
+  "function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint amountIn, uint amountOutMin, address[] path, address to, uint deadline)",
+  "function addLiquidity(address tokenA, address tokenB, uint amountADesired, uint amountBDesired, uint amountAMin, uint amountBMin, address to, uint deadline) returns (uint, uint, uint)",
+  "function addLiquidityETH(address token, uint amountTokenDesired, uint amountTokenMin, uint amountETHMin, address to, uint deadline) payable returns (uint, uint, uint)",
+  "function removeLiquidity(address tokenA, address tokenB, uint liquidity, uint amountAMin, uint amountBMin, address to, uint deadline) returns (uint, uint)",
+];
+export const FACTORY_ABI = ["function getPair(address, address) view returns (address)"];
+export const PAIR_ABI = [
+  "function getReserves() view returns (uint112, uint112, uint32)",
+  "function token0() view returns (address)",
+  "function totalSupply() view returns (uint256)",
+  "function balanceOf(address) view returns (uint256)",
+  "function approve(address, uint256) returns (bool)",
+  "function allowance(address, address) view returns (uint256)",
+];
+export const ERC20_ABI = [
+  "function symbol() view returns (string)",
+  "function decimals() view returns (uint8)",
+  "function balanceOf(address) view returns (uint256)",
+  "function allowance(address, address) view returns (uint256)",
+  "function approve(address, uint256) returns (bool)",
+];
+
+export const NATIVE = "native";
+export type TokenOption = { key: string; label: string };
+
+const LIQUID_TOKENS: Record<number, TokenOption[]> = {
+  1: [
+    { key: "0xdAC17F958D2ee523a2206206994597C13D831ec7", label: "USDT" },
+    { key: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", label: "USDC" },
+  ],
+  56: [
+    { key: "0x55d398326f99059fF775485246999027B3197955", label: "USDT" },
+    { key: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", label: "USDC" },
+  ],
+  8453: [{ key: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", label: "USDC" }],
+};
+
+export const tokenOptions = (chainId: number, currency: string): TokenOption[] => [
+  { key: NATIVE, label: currency },
+  ...(LIQUID_TOKENS[chainId] ?? []),
+  ...OFFICIAL_ASSETS.map((a) => ({ key: a.address, label: `دارایی #${String(a.id).padStart(2, "0")}` })),
+];
+
+/* ───────────── Internal simulator: weighted multi-token AMM (Balancer-style) ───────────── */
+
+export type SimEvent = { t: number; kind: "create" | "add" | "remove" | "swap"; detail: string };
+export type SimPool = {
+  id: string;
+  chainId: number;
+  name: string;
+  tokens: string[];
+  weights: number[];
+  reserves: number[];
+  feeBps: number;
+  lpSupply: number;
+  lpMine: number;
+  volume0: number;
+  fees0: number;
+  createdAt: number;
+  history: SimEvent[];
+};
+
+const KEY = "ostad.amm.v1";
+export const loadPools = (): SimPool[] => {
+  try { return JSON.parse(localStorage.getItem(KEY) ?? "[]") as SimPool[]; } catch { return []; }
+};
+export const savePools = (p: SimPool[]) => localStorage.setItem(KEY, JSON.stringify(p));
+
+export const FEE_TIERS = [1, 5, 30, 100] as const; // bps: 0.01% 0.05% 0.3% 1%
+
+/** Price of token j expressed in token i. */
+export const spot = (p: SimPool, i: number, j: number) => (p.reserves[i]! / p.weights[i]!) / (p.reserves[j]! / p.weights[j]!);
+
+export const tvl0 = (p: SimPool) => p.reserves.reduce((s, r, j) => s + r * spot(p, 0, j), 0);
+
+export const quoteSim = (p: SimPool, i: number, o: number, amountIn: number) => {
+  const bi = p.reserves[i]!, bo = p.reserves[o]!;
+  const ain = amountIn * (1 - p.feeBps / 10000);
+  const out = bo * (1 - Math.pow(bi / (bi + ain), p.weights[i]! / p.weights[o]!));
+  const before = spot(p, i, o);
+  const after = ((bi + ain) / p.weights[i]!) / ((bo - out) / p.weights[o]!);
+  return { out, impact: Math.max(0, (after - before) / before) * 100, rate: out / amountIn };
+};
+
+export const swapSim = (p: SimPool, i: number, o: number, amountIn: number, minOut: number): SimPool => {
+  const q = quoteSim(p, i, o, amountIn);
+  if (!(q.out > 0) || q.out < minOut) throw new Error("خروجی کمتر از حداقل اسلیپیج است");
+  const reserves = [...p.reserves];
+  reserves[i] = reserves[i]! + amountIn;
+  reserves[o] = reserves[o]! - q.out;
+  const in0 = amountIn * spot(p, 0, i);
+  return {
+    ...p, reserves, volume0: p.volume0 + in0, fees0: p.fees0 + (in0 * p.feeBps) / 10000,
+    history: [{ t: Date.now(), kind: "swap" as const, detail: `${amountIn} ${p.tokens[i]} → ${q.out.toFixed(6)} ${p.tokens[o]}` }, ...p.history].slice(0, 100),
+  };
+};
+
+export const addSim = (p: SimPool, fraction: number): SimPool => {
+  const minted = p.lpSupply * fraction;
+  return {
+    ...p, reserves: p.reserves.map((r) => r * (1 + fraction)), lpSupply: p.lpSupply + minted, lpMine: p.lpMine + minted,
+    history: [{ t: Date.now(), kind: "add" as const, detail: `+${minted.toFixed(4)} LP` }, ...p.history].slice(0, 100),
+  };
+};
+
+export const removeSim = (p: SimPool, lp: number): SimPool => {
+  if (lp <= 0 || lp > p.lpMine) throw new Error("مقدار LP نامعتبر است");
+  const f = lp / p.lpSupply;
+  return {
+    ...p, reserves: p.reserves.map((r) => r * (1 - f)), lpSupply: p.lpSupply - lp, lpMine: p.lpMine - lp,
+    history: [{ t: Date.now(), kind: "remove" as const, detail: `-${lp.toFixed(4)} LP` }, ...p.history].slice(0, 100),
+  };
+};
+
+export const aprSim = (p: SimPool) => {
+  const days = Math.max((Date.now() - p.createdAt) / 86400000, 1 / 24);
+  const t = tvl0(p);
+  return t > 0 ? (p.fees0 / t) * (365 / days) * 100 : 0;
+};
+
+################################################################
+# FILE 9: src/components/SwapPanel.tsx
+################################################################
+
+import { Contract, formatUnits, MaxUint256, parseUnits } from "ethers";
+import { ArrowDownUp } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
+
+import { Button } from "@/components/ui/button";
+import { DEXES, ERC20_ABI, NATIVE, ROUTER_ABI, readProvider, tokenOptions } from "@/lib/amm";
+import { readTradeSettings } from "@/lib/trade-settings";
+import { CHAINS, chainById, type useWallet } from "@/lib/wallet";
+
+type Wallet = ReturnType<typeof useWallet>;
+
+async function decimalsOf(chainId: number, key: string) {
+  if (key === NATIVE) return 18;
+  const p = readProvider(chainId);
+  return Number(await new Contract(key, ERC20_ABI, p).getFunction("decimals")());
+}
+
+/** In-app swap through the chain's V2 router — quote, slippage, approve and swap without leaving the bank. */
+export function SwapPanel({ wallet, initialOut }: { wallet: Wallet; initialOut?: string | undefined }) {
+  const [chainId, setChainId] = useState(wallet.chainId && DEXES[wallet.chainId] ? wallet.chainId : 56);
+  const dex = DEXES[chainId];
+  const currency = chainById(chainId)?.currency ?? "ETH";
+  const opts = useMemo(() => tokenOptions(chainId, currency), [chainId, currency]);
+  const [from, setFrom] = useState(NATIVE);
+  const [to, setTo] = useState(initialOut || opts[1]!.key);
+  const [amount, setAmount] = useState("");
+  const [slippage, setSlippage] = useState(0.5);
+  const [quote, setQuote] = useState<{ out: string; raw: bigint; dec: number } | null>(null);
+  const [quoteErr, setQuoteErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => { setSlippage(readTradeSettings().slippage); }, []);
+  useEffect(() => { if (initialOut) setTo(initialOut); }, [initialOut]);
+
+  const path = (a: string, b: string) => {
+    const w = dex!.wrapped;
+    const A = a === NATIVE ? w : a, B = b === NATIVE ? w : b;
+    return A === w || B === w ? [A, B] : [A, w, B];
+  };
+
+  useEffect(() => {
+    setQuote(null); setQuoteErr(null);
+    if (!dex || !amount || Number(amount) <= 0 || from === to) return;
+    const id = setTimeout(async () => {
+      try {
+        const [di, dout] = await Promise.all([decimalsOf(chainId, from), decimalsOf(chainId, to)]);
+        const r = new Contract(dex.router, ROUTER_ABI, readProvider(chainId));
+        const amounts = (await r.getFunction("getAmountsOut")(parseUnits(amount, di), path(from, to))) as bigint[];
+        const raw = amounts[amounts.length - 1]!;
+        setQuote({ out: formatUnits(raw, dout), raw, dec: di });
+      } catch {
+        setQuoteErr("نرخ دریافت نشد؛ نقدینگی این جفت یا اتصال نود را بررسی کنید");
+      }
+    }, 400);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chainId, from, to, amount]);
+
+  const swap = async () => {
+    if (!dex || !quote) return;
+    if (!wallet.address) { toast.error("ابتدا کیف پول را متصل کنید"); return; }
+    setBusy(true);
+    try {
+      if (wallet.chainId !== chainId) await wallet.switchChain(chainById(chainId)!);
+      const signer = await wallet.getSigner(chainId);
+      const router = new Contract(dex.router, ROUTER_ABI, signer);
+      const amountIn = parseUnits(amount, quote.dec);
+      const minOut = (quote.raw * BigInt(Math.floor((100 - slippage) * 100))) / 10000n;
+      const deadline = Math.floor(Date.now() / 1000) + 1200;
+      const p = path(from, to);
+      if (from !== NATIVE) {
+        const t = new Contract(from, ERC20_ABI, signer);
+        const allowance = (await t.getFunction("allowance")(wallet.address, dex.router)) as bigint;
+        if (allowance < amountIn) { toast.message("تأیید مجوز توکن…"); await (await t.getFunction("approve")(dex.router, MaxUint256)).wait(); }
+      }
+      const tx = from === NATIVE
+        ? await router.getFunction("swapExactETHForTokensSupportingFeeOnTransferTokens")(minOut, p, wallet.address, deadline, { value: amountIn })
+        : to === NATIVE
+          ? await router.getFunction("swapExactTokensForETHSupportingFeeOnTransferTokens")(amountIn, minOut, p, wallet.address, deadline)
+          : await router.getFunction("swapExactTokensForTokensSupportingFeeOnTransferTokens")(amountIn, minOut, p, wallet.address, deadline);
+      toast.message("تراکنش ارسال شد…");
+      await tx.wait();
+      toast.success("سواپ با موفقیت انجام شد");
+      setAmount("");
+    } catch (e) {
+      toast.error(((e as { shortMessage?: string }).shortMessage ?? (e as Error).message).slice(0, 140));
+    } finally { setBusy(false); }
+  };
+
+  const changeChain = (nextChain: number) => {
+    setChainId(nextChain);
+    setFrom(NATIVE);
+    setTo(tokenOptions(nextChain, chainById(nextChain)?.currency ?? "ETH")[1]!.key);
+    setQuote(null);
+    setQuoteErr(null);
+  };
+
+  const sel = "w-full rounded-xl border border-border bg-surface px-3 py-2.5 text-[13px] text-foreground";
+  return (
+    <div className="space-y-3">
+      <select aria-label="شبکه" className={sel} value={chainId} onChange={(e) => changeChain(Number(e.target.value))}>
+        {CHAINS.filter((c) => DEXES[c.id]).map((c) => <option key={c.id} value={c.id}>{c.name} · {DEXES[c.id]!.name}</option>)}
+      </select>
+      <div className="rounded-xl border border-border bg-surface p-3">
+        <div className="text-[11px] text-muted-foreground">پرداخت می‌کنید</div>
+        <div className="mt-1 flex gap-2">
+          <input dir="ltr" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.0" className="num min-w-0 flex-1 bg-transparent text-[20px] font-bold outline-none" />
+          <select aria-label="توکن مبدا" className="rounded-lg border border-border bg-card px-2 text-[12px]" value={from} onChange={(e) => setFrom(e.target.value)}>
+            {opts.map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}
+          </select>
+        </div>
+      </div>
+      <div className="flex justify-center"><Button size="icon" variant="outline" aria-label="جابجایی" onClick={() => { setFrom(to); setTo(from); }}><ArrowDownUp /></Button></div>
+      <div className="rounded-xl border border-border bg-surface p-3">
+        <div className="text-[11px] text-muted-foreground">دریافت می‌کنید (تخمینی)</div>
+        <div className="mt-1 flex gap-2">
+          <div dir="ltr" className="num min-w-0 flex-1 truncate text-[20px] font-bold text-gold">{quote ? Number(quote.out).toPrecision(8) : "—"}</div>
+          <select aria-label="توکن مقصد" className="rounded-lg border border-border bg-card px-2 text-[12px]" value={to} onChange={(e) => setTo(e.target.value)}>
+            {opts.map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}
+          </select>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 text-[12px]">
+        <span className="text-muted-foreground">اسلیپیج</span>
+        {[0.1, 0.5, 1, 3].map((s) => <button key={s} onClick={() => setSlippage(s)} className={`num rounded-lg border px-2 py-1 ${slippage === s ? "border-gold/50 bg-gold/10 text-gold" : "border-border"}`}>{s}%</button>)}
+      </div>
+      {quote && <div className="num space-y-1 rounded-xl border border-border p-3 text-[11px] text-muted-foreground">
+        <div className="flex justify-between"><span>نرخ</span><span dir="ltr">1 = {(Number(quote.out) / Number(amount)).toPrecision(6)}</span></div>
+        <div className="flex justify-between"><span>حداقل دریافت</span><span dir="ltr">{(Number(quote.out) * (1 - slippage / 100)).toPrecision(6)}</span></div>
+        <div className="flex justify-between"><span>کارمزد استخر</span><span>{(dex!.feeBps / 100).toFixed(2)}%</span></div>
+      </div>}
+      {quoteErr && <p className="text-[11px] text-rose">{quoteErr}</p>}
+      <Button className="w-full rounded-xl" disabled={!quote || busy} onClick={() => void swap()}>{busy ? "در حال انجام…" : wallet.address ? "تأیید و سواپ" : "اتصال کیف پول برای سواپ"}</Button>
+      <p className="text-[10px] text-muted-foreground">سواپ مستقیم از قرارداد روتر {dex?.name} داخل همین صفحه انجام می‌شود؛ برای Ostad Chain از شبیه‌ساز استخرها استفاده کنید.</p>
+    </div>
+  );
+}
+
+################################################################
+# FILE 10: src/lib/trade-settings.ts
+################################################################
+
+export type TradeSettings = { slippage: number; speed: 'standard' | 'fast' | 'urgent' };
+export const defaultTradeSettings: TradeSettings = { slippage: 0.5, speed: 'standard' };
+export function readTradeSettings(): TradeSettings {
+  try {
+    const value = JSON.parse(localStorage.getItem('ostad.trade-settings.v1') ?? 'null') as TradeSettings | null;
+    if (value && Number.isFinite(value.slippage) && value.slippage >= 0.1 && value.slippage <= 5 && ['standard', 'fast', 'urgent'].includes(value.speed)) return value;
+  } catch { /* use defaults */ }
+  return defaultTradeSettings;
+}
+
+################################################################
+# FILE 11: src/lib/deploy.ts
+################################################################
+
+import { Interface, ParamType, parseEther } from "ethers";
+
+export function deploymentInterface(text: string): Interface {
+  const abi: unknown = JSON.parse(text);
+  if (!Array.isArray(abi)) throw new Error("ABI باید یک آرایه JSON باشد");
+  return new Interface(abi);
+}
+
+function argument(raw: unknown, param: ParamType): unknown {
+  if (param.baseType === "array" && param.arrayChildren) {
+    const values: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(values)) throw new Error(`${param.name}: آرایه JSON لازم است`);
+    return values.map((v) => argument(v, param.arrayChildren as ParamType));
+  }
+  if (param.baseType === "tuple") {
+    const values: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(values) || values.length !== param.components?.length) throw new Error(`${param.name}: مقادیر tuple را به صورت آرایه JSON وارد کنید`);
+    return values.map((v, i) => {
+      const child = param.components?.[i];
+      if (!child) throw new Error("ورودی سازنده نامعتبر است");
+      return argument(v, child);
+    });
+  }
+  if (param.type === "bool") {
+    if (raw === true || raw === "true" || raw === "1") return true;
+    if (raw === false || raw === "false" || raw === "0") return false;
+    throw new Error(`${param.name}: فقط true یا false`);
+  }
+  return typeof raw === "string" && param.type !== "string" ? raw.trim() : raw;
+}
+
+export function prepareDeployment(abiText: string, bytecodeText: string, inputs: string[], valueText = "") {
+  const iface = deploymentInterface(abiText);
+  const bytecode = bytecodeText.trim();
+  if (!/^0x(?:[a-fA-F0-9]{2})+$/.test(bytecode)) throw new Error("بایت‌کد ساخت باید هگز زوج با پیشوند 0x و بدون لینک کتابخانه حل‌نشده باشد");
+  if (inputs.length !== iface.deploy.inputs.length) throw new Error("تعداد ورودی‌های سازنده نادرست است");
+  const args = iface.deploy.inputs.map((p, i) => argument(inputs[i], p));
+  // Ethers validates integer ranges, addresses, bytes, and nested ABI values.
+  iface.encodeDeploy(args);
+  const value = valueText.trim() ? parseEther(valueText.trim()) : 0n;
+  if (value < 0n) throw new Error("مبلغ نمی‌تواند منفی باشد");
+  if (value > 0n && !iface.deploy.payable) throw new Error("سازنده این قرارداد پرداخت‌پذیر نیست");
+  return { iface, bytecode, args, value };
+}
+
+################################################################
+# FILE 12: src/lib/migration.ts
+################################################################
+
+import { getAddress, ZeroAddress } from "ethers";
+
+export function migrationDestination(raw: string, source: string): string {
+  const destination = getAddress(raw.trim());
+  if (destination === ZeroAddress || destination.toLowerCase() === source.toLowerCase()) throw new Error("مقصد باید کیف پول جدید و متفاوت از مبدا باشد");
+  return destination;
+}
+
+export function nativeSweepAmount(balance: bigint, gas: bigint, price: bigint, minimumReserve: bigint): bigint {
+  if (balance < 0n || gas <= 0n || price <= 0n || minimumReserve < 0n) throw new Error("برآورد گس معتبر نیست");
+  const gasReserve = (gas * price * 120n + 99n) / 100n;
+  const reserve = gasReserve + minimumReserve;
+  return balance > reserve ? balance - reserve : 0n;
+}
+
+################################################################
+# FILE 13: src/lib/contracts.ts
+################################################################
+
+// Auto-generated by scripts/compile-contracts.mjs — do not edit by hand.
+export const OstadTokenArtifact = {
+  "abi": [
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "_name",
+          "type": "string"
+        },
+        {
+          "internalType": "string",
+          "name": "_symbol",
+          "type": "string"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_supply",
+          "type": "uint256"
+        },
+        {
+          "internalType": "address",
+          "name": "_owner",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "constructor"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "owner",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "spender",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "value",
+          "type": "uint256"
+        }
+      ],
+      "name": "Approval",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "value",
+          "type": "uint256"
+        }
+      ],
+      "name": "Transfer",
+      "type": "event"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "allowance",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "spender",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "value",
+          "type": "uint256"
+        }
+      ],
+      "name": "approve",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "balanceOf",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "decimals",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "name",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "symbol",
+      "outputs": [
+        {
+          "internalType": "string",
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "totalSupply",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "value",
+          "type": "uint256"
+        }
+      ],
+      "name": "transfer",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "value",
+          "type": "uint256"
+        }
+      ],
+      "name": "transferFrom",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    }
+  ],
+  "bytecode": "0x608060405234801561000f575f5ffd5b506040516108fa3803806108fa83398101604081905261002e9161013e565b5f610039858261025a565b506001610046848261025a565b5060028290556001600160a01b0381165f818152600360209081526040808320869055518581527fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef910160405180910390a350505050610318565b634e487b7160e01b5f52604160045260245ffd5b5f82601f8301126100c4575f5ffd5b81516001600160401b038111156100dd576100dd6100a1565b604051601f8201601f19908116603f011681016001600160401b038111828210171561010b5761010b6100a1565b604052818152838201602001851015610122575f5ffd5b8160208501602083015e5f918101602001919091529392505050565b5f5f5f5f60808587031215610151575f5ffd5b84516001600160401b03811115610166575f5ffd5b610172878288016100b5565b602087015190955090506001600160401b0381111561018f575f5ffd5b61019b878288016100b5565b60408701516060880151919550935090506001600160a01b03811681146101c0575f5ffd5b939692955090935050565b600181811c908216806101df57607f821691505b6020821081036101fd57634e487b7160e01b5f52602260045260245ffd5b50919050565b601f821115610255578282111561025557805f5260205f20601f840160051c602085101561022e57505f5b90810190601f840160051c035f5b81811015610251575f8382015560010161023c565b5050505b505050565b81516001600160401b03811115610273576102736100a1565b6102878161028184546101cb565b84610203565b6020601f8211600181146102b9575f83156102a25750848201515b5f19600385901b1c1916600184901b178455610311565b5f84815260208120601f198516915b828110156102e857878501518255602094850194600190920191016102c8565b508482101561030557868401515f19600387901b60f8161c191681555b505060018360011b0184555b5050505050565b6105d5806103255f395ff3fe608060405234801561000f575f5ffd5b5060043610610090575f3560e01c8063313ce56711610063578063313ce567146100ff57806370a082311461011957806395d89b4114610138578063a9059cbb14610140578063dd62ed3e14610153575f5ffd5b806306fdde0314610094578063095ea7b3146100b257806318160ddd146100d557806323b872dd146100ec575b5f5ffd5b61009c61017d565b6040516100a99190610445565b60405180910390f35b6100c56100c0366004610495565b610208565b60405190151581526020016100a9565b6100de60025481565b6040519081526020016100a9565b6100c56100fa3660046104bd565b610274565b610107601281565b60405160ff90911681526020016100a9565b6100de6101273660046104f7565b60036020525f908152604090205481565b61009c610324565b6100c561014e366004610495565b610331565b6100de610161366004610517565b600460209081525f928352604080842090915290825290205481565b5f805461018990610548565b80601f01602080910402602001604051908101604052809291908181526020018280546101b590610548565b80156102005780601f106101d757610100808354040283529160200191610200565b820191905f5260205f20905b8154815290600101906020018083116101e357829003601f168201915b505050505081565b335f8181526004602090815260408083206001600160a01b038716808552925280832085905551919290917f8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925906102629086815260200190565b60405180910390a35060015b92915050565b6001600160a01b0383165f908152600460209081526040808320338452909152812054828110156102d85760405162461bcd60e51b8152602060048201526009602482015268616c6c6f77616e636560b81b60448201526064015b60405180910390fd5b5f19811461030e576102ea8382610580565b6001600160a01b0386165f9081526004602090815260408083203384529091529020555b610319858585610346565b506001949350505050565b6001805461018990610548565b5f61033d338484610346565b50600192915050565b6001600160a01b0382166103865760405162461bcd60e51b8152602060048201526007602482015266746f207a65726f60c81b60448201526064016102cf565b6001600160a01b0383165f90815260036020526040902054818110156103d85760405162461bcd60e51b815260206004820152600760248201526662616c616e636560c81b60448201526064016102cf565b6001600160a01b038085165f8181526003602052604080822086860390559286168082529083902080548601905591517fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef906104379086815260200190565b60405180910390a350505050565b602081525f82518060208401528060208501604085015e5f604082850101526040601f19601f83011684010191505092915050565b80356001600160a01b0381168114610490575f5ffd5b919050565b5f5f604083850312156104a6575f5ffd5b6104af8361047a565b946020939093013593505050565b5f5f5f606084860312156104cf575f5ffd5b6104d88461047a565b92506104e66020850161047a565b929592945050506040919091013590565b5f60208284031215610507575f5ffd5b6105108261047a565b9392505050565b5f5f60408385031215610528575f5ffd5b6105318361047a565b915061053f6020840161047a565b90509250929050565b600181811c9082168061055c57607f821691505b60208210810361057a57634e487b7160e01b5f52602260045260245ffd5b50919050565b8181038181111561026e57634e487b7160e01b5f52601160045260245ffdfea26469706673582212209dd3d46972b60a02883e9deb50b95598d7cd06e303255777de3628f68fdc09a964736f6c63430008250033"
+} as const;
+
+export const OstadFairLaunchArtifact = {
+  "abi": [
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "_token",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_tokensForSale",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_startTime",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_endTime",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_softCap",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_hardCap",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "_maxPerWallet",
+          "type": "uint256"
+        },
+        {
+          "internalType": "address",
+          "name": "_owner",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "constructor"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "buyer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "tokens",
+          "type": "uint256"
+        }
+      ],
+      "name": "Claimed",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "buyer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "amount",
+          "type": "uint256"
+        }
+      ],
+      "name": "Contributed",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "raised",
+          "type": "uint256"
+        }
+      ],
+      "name": "Finalized",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "buyer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "amount",
+          "type": "uint256"
+        }
+      ],
+      "name": "Refunded",
+      "type": "event"
+    },
+    {
+      "inputs": [],
+      "name": "claim",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "claimed",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "contribute",
+      "outputs": [],
+      "stateMutability": "payable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "contribution",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "endTime",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "hardCap",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "maxPerWallet",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "owner",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "ownerWithdrawn",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "refund",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "softCap",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "startTime",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "status",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "token",
+      "outputs": [
+        {
+          "internalType": "contract OstadToken",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "tokensForSale",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "buyer",
+          "type": "address"
+        }
+      ],
+      "name": "tokensOf",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "totalRaised",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "withdraw",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "stateMutability": "payable",
+      "type": "receive"
+    }
+  ],
+  "bytecode": "0x610180604052348015610010575f5ffd5b5060405161116438038061116483398101604081905261002f91610105565b8585116100705760405162461bcd60e51b81526004016100679060208082526004908201526374696d6560e01b604082015260600190565b60405180910390fd5b83831015801561007f57505f83115b6100b45760405162461bcd60e51b8152600401610067906020808252600490820152636361707360e01b604082015260600190565b6001600160a01b0397881660a05260c09690965260e0949094526101009290925261012052610140526101605216608052610170565b80516001600160a01b0381168114610100575f5ffd5b919050565b5f5f5f5f5f5f5f5f610100898b03121561011d575f5ffd5b610126896100ea565b60208a015160408b015160608c015160808d015160a08e015160c08f0151959d50939b50919950975095509350915061016160e08a016100ea565b90509295985092959890939650565b60805160a05160c05160e05161010051610120516101405161016051610f0661025e5f395f81816101df01528181610559015261058e01525f81816103a8015281816104f2015281816106c0015281816107b101526109ac01525f81816102d7015281816106f0015281816107f3015281816109ee0152610c3701525f8181610198015281816104620152818161069501528181610788015281816109830152610bf801525f8181610259015281816103ff015261066801525f818161012c0152610dcd01525f81816103db0152610b1501525f818161028c0152818161072d01526108a40152610f065ff3fe608060405260043610610108575f3560e01c80638da5cb5b11610092578063c884ef8311610062578063c884ef8314610336578063d7bb99ba14610364578063e2dc43101461036c578063fb86a40414610397578063fc0c546a146103ca575f5ffd5b80638da5cb5b1461027b578063906a26e0146102c6578063c20615ed146102f9578063c5c4744c14610322575f5ffd5b8063453c2310116100d8578063453c2310146101ce5780634e71d92d14610201578063590e1ae3146102155780635a3f26721461022957806378e9792514610248575f5ffd5b806312aef8c31461011b578063200d2ed2146101615780633197cbb6146101875780633ccfd60b146101ba575f5ffd5b36610117576101156103fd565b005b5f5ffd5b348015610126575f5ffd5b5061014e7f000000000000000000000000000000000000000000000000000000000000000081565b6040519081526020015b60405180910390f35b34801561016c575f5ffd5b50610175610665565b60405160ff9091168152602001610158565b348015610192575f5ffd5b5061014e7f000000000000000000000000000000000000000000000000000000000000000081565b3480156101c5575f5ffd5b50610115610722565b3480156101d9575f5ffd5b5061014e7f000000000000000000000000000000000000000000000000000000000000000081565b34801561020c575f5ffd5b50610115610981565b348015610220575f5ffd5b50610115610bf6565b348015610234575f5ffd5b5061014e610243366004610e01565b610d9d565b348015610253575f5ffd5b5061014e7f000000000000000000000000000000000000000000000000000000000000000081565b348015610286575f5ffd5b506102ae7f000000000000000000000000000000000000000000000000000000000000000081565b6040516001600160a01b039091168152602001610158565b3480156102d1575f5ffd5b5061014e7f000000000000000000000000000000000000000000000000000000000000000081565b348015610304575f5ffd5b506001546103129060ff1681565b6040519015158152602001610158565b34801561032d575f5ffd5b5061014e5f5481565b348015610341575f5ffd5b50610312610350366004610e01565b60036020525f908152604090205460ff1681565b6101156103fd565b348015610377575f5ffd5b5061014e610386366004610e01565b60026020525f908152604090205481565b3480156103a2575f5ffd5b5061014e7f000000000000000000000000000000000000000000000000000000000000000081565b3480156103d5575f5ffd5b506102ae7f000000000000000000000000000000000000000000000000000000000000000081565b7f00000000000000000000000000000000000000000000000000000000000000004210156104605760405162461bcd60e51b815260206004820152600b60248201526a1b9bdd081cdd185c9d195960aa1b60448201526064015b60405180910390fd5b7f00000000000000000000000000000000000000000000000000000000000000004211156104b85760405162461bcd60e51b8152602060048201526005602482015264195b99195960da1b6044820152606401610457565b5f34116104f05760405162461bcd60e51b8152600401610457906020808252600490820152637a65726f60e01b604082015260600190565b7f0000000000000000000000000000000000000000000000000000000000000000345f5461051e9190610e42565b11156105575760405162461bcd60e51b8152602060048201526008602482015267068617264206361760c41b6044820152606401610457565b7f0000000000000000000000000000000000000000000000000000000000000000156105f457335f908152600260205260409020547f0000000000000000000000000000000000000000000000000000000000000000906105b9903490610e42565b11156105f45760405162461bcd60e51b815260206004820152600a602482015269077616c6c6574206361760b41b6044820152606401610457565b335f9081526002602052604081208054349290610612908490610e42565b92505081905550345f5f8282546106299190610e42565b909155505060405134815233907f62722348256371b5147820d6cad90c40fd2da1ccee18c3ed52c0bca5a61dbbab9060200160405180910390a2565b5f7f000000000000000000000000000000000000000000000000000000000000000042101561069357505f90565b7f000000000000000000000000000000000000000000000000000000000000000042111580156106e357507f00000000000000000000000000000000000000000000000000000000000000005f54105b156106ee5750600190565b7f00000000000000000000000000000000000000000000000000000000000000005f541061071c5750600290565b50600390565b336001600160a01b037f000000000000000000000000000000000000000000000000000000000000000016146107865760405162461bcd60e51b81526020600482015260096024820152683737ba1037bbb732b960b91b6044820152606401610457565b7f00000000000000000000000000000000000000000000000000000000000000004211806107d557507f00000000000000000000000000000000000000000000000000000000000000005f5410155b6107f15760405162461bcd60e51b815260040161045790610e55565b7f00000000000000000000000000000000000000000000000000000000000000005f5410156108555760405162461bcd60e51b815260206004820152601060248201526f1cdbd99d0818d85c081b9bdd081b595d60821b6044820152606401610457565b60015460ff16156108915760405162461bcd60e51b815260040161045790602080825260049082015263646f6e6560e01b604082015260600190565b6001805460ff1916811790556040515f907f00000000000000000000000000000000000000000000000000000000000000006001600160a01b03169047908381818185875af1925050503d805f8114610905576040519150601f19603f3d011682016040523d82523d5f602084013e61090a565b606091505b50509050806109445760405162461bcd60e51b8152600401610457906020808252600490820152631cd95b9960e21b604082015260600190565b7f839cf22e1ba87ce2f5b9bbf46cf0175a09eed52febdfaac8852478e68203c7635f5460405161097691815260200190565b60405180910390a150565b7f00000000000000000000000000000000000000000000000000000000000000004211806109d057507f00000000000000000000000000000000000000000000000000000000000000005f5410155b6109ec5760405162461bcd60e51b815260040161045790610e55565b7f00000000000000000000000000000000000000000000000000000000000000005f541015610a505760405162461bcd60e51b815260206004820152601060248201526f1cdbd99d0818d85c081b9bdd081b595d60821b6044820152606401610457565b335f9081526003602052604090205460ff1615610a995760405162461bcd60e51b815260206004820152600760248201526618db185a5b595960ca1b6044820152606401610457565b5f610aa333610d9d565b90505f8111610ade5760405162461bcd60e51b81526020600482015260076024820152666e6f7468696e6760c81b6044820152606401610457565b335f8181526003602052604090819020805460ff191660011790555163a9059cbb60e01b81526004810191909152602481018290527f00000000000000000000000000000000000000000000000000000000000000006001600160a01b03169063a9059cbb906044016020604051808303815f875af1158015610b63573d5f5f3e3d5ffd5b505050506040513d601f19601f82011682018060405250810190610b879190610e7b565b610bbe5760405162461bcd60e51b81526020600482015260086024820152673a3930b739b332b960c11b6044820152606401610457565b60405181815233907fd8138f8a3f377c5259ca548e70e4c2de94f129f5a11036a15b69513cba2b426a9060200160405180910390a250565b7f00000000000000000000000000000000000000000000000000000000000000004211610c355760405162461bcd60e51b815260040161045790610e55565b7f00000000000000000000000000000000000000000000000000000000000000005f5410610c915760405162461bcd60e51b81526020600482015260096024820152681cdd58d8d95959195960ba1b6044820152606401610457565b335f9081526002602052604090205480610cd75760405162461bcd60e51b81526020600482015260076024820152666e6f7468696e6760c81b6044820152606401610457565b335f818152600260205260408082208290555190919083908381818185875af1925050503d805f8114610d25576040519150601f19603f3d011682016040523d82523d5f602084013e610d2a565b606091505b5050905080610d645760405162461bcd60e51b8152600401610457906020808252600490820152631cd95b9960e21b604082015260600190565b60405182815233907fd7dee2702d63ad89917b6a4da9981c90c4d24f8c2bdfd64c604ecae57d8d06519060200160405180910390a25050565b5f5f545f03610dad57505f919050565b5f80546001600160a01b03841682526002602052604090912054610df1907f0000000000000000000000000000000000000000000000000000000000000000610e9a565b610dfb9190610eb1565b92915050565b5f60208284031215610e11575f5ffd5b81356001600160a01b0381168114610e27575f5ffd5b9392505050565b634e487b7160e01b5f52601160045260245ffd5b80820180821115610dfb57610dfb610e2e565b6020808252600c908201526b1b9bdd08199a5b9a5cda195960a21b604082015260600190565b5f60208284031215610e8b575f5ffd5b81518015158114610e27575f5ffd5b8082028115828204841417610dfb57610dfb610e2e565b5f82610ecb57634e487b7160e01b5f52601260045260245ffd5b50049056fea2646970667358221220095b01340e3d2c711ea328d86b0ea69a2d2e140427e62c1962edaf9b7b881af564736f6c63430008250033"
+} as const;
